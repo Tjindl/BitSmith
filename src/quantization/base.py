@@ -99,6 +99,68 @@ def quantize_weight(
     return W_dq.reshape(orig_shape).to(orig_dtype)
 
 
+def quantize_to_packed(
+    weight: Tensor,
+    bits: int,
+    group_size: int = 128,
+) -> tuple[bytes, Tensor, Tensor]:
+    """
+    Quantize a weight tensor and return the packed integer representation
+    needed by the C++ inference engine.
+
+    Only bits=4 is supported for nibble packing (two 4-bit values per byte).
+    bits=8 stores one byte per weight (no packing).
+
+    Args:
+        weight:     [out_features, in_features] float32 weight matrix.
+        bits:       4 or 8.
+        group_size: Quantization group size along in_features.
+
+    Returns:
+        packed_bytes: Raw bytes of packed integers.
+                      INT4: [out_features, in_features/2] uint8 (lo nibble=even, hi=odd)
+                      INT8: [out_features, in_features]   uint8
+        scales:       float32 tensor [out_features, in_features // group_size]
+        zeros:        float32 tensor [out_features, in_features // group_size]
+    """
+    assert bits in (4, 8), f"quantize_to_packed only supports bits=4 or 8, got {bits}"
+
+    W = weight.float()
+    out_features, in_features = W.shape
+    assert in_features % group_size == 0, (
+        f"in_features={in_features} must be divisible by group_size={group_size}"
+    )
+    n_groups = in_features // group_size
+    n_levels = 2**bits - 1
+
+    W_grouped = W.reshape(out_features, n_groups, group_size)
+
+    w_min = W_grouped.amin(dim=-1, keepdim=True)
+    w_max = W_grouped.amax(dim=-1, keepdim=True)
+
+    scales = (w_max - w_min).clamp(min=1e-8) / n_levels   # [out, G, 1]
+    zeros  = (-w_min / scales).round().clamp(0, n_levels)  # [out, G, 1]
+
+    W_int = (W_grouped / scales + zeros).round().clamp(0, n_levels).to(torch.uint8)
+    # W_int: [out, n_groups, group_size]
+
+    scales_out = scales.squeeze(-1)  # [out, n_groups]
+    zeros_out  = zeros.squeeze(-1)   # [out, n_groups]
+
+    W_int_flat = W_int.reshape(out_features, in_features)  # [out, in]
+
+    if bits == 4:
+        # Pack two INT4 values per byte: lo nibble = even index, hi nibble = odd index
+        # W_int_flat[:, 0::2] → even-indexed weights (lo nibble)
+        # W_int_flat[:, 1::2] → odd-indexed weights  (hi nibble)
+        assert in_features % 2 == 0
+        packed = (W_int_flat[:, 0::2] | (W_int_flat[:, 1::2] << 4)).contiguous()
+    else:  # bits == 8
+        packed = W_int_flat.contiguous()
+
+    return packed.numpy().tobytes(), scales_out, zeros_out
+
+
 def compute_model_size_mb(
     model: torch.nn.Module,
     linear_bits: int,
