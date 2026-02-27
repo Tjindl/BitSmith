@@ -31,9 +31,11 @@ engine:
 	$(VENV)/bin/cmake . \
 	  -B $(BUILD_DIR) \
 	  -DCMAKE_BUILD_TYPE=Release \
+	  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
 	  -Dpybind11_DIR=$(shell $(PYTHON) -m pybind11 --cmakedir) \
 	  -DCMAKE_OSX_ARCHITECTURES=arm64
 	$(VENV)/bin/cmake --build $(BUILD_DIR) --target bitsmith_cpp -j4
+	ln -sf $(BUILD_DIR)/compile_commands.json .
 
 ## Export INT4 weights + run greedy generation demo
 engine-demo: engine
