@@ -3,7 +3,7 @@ PYTHON    := $(VENV)/bin/python3
 PIP       := $(VENV)/bin/pip
 BUILD_DIR := build
 
-.PHONY: install benchmark benchmark-fast dashboard engine engine-demo clean clean-engine
+.PHONY: install benchmark benchmark-fast dashboard engine engine-demo prune-benchmark prune-fast clean clean-engine
 
 ## Set up the virtual environment and install dependencies
 install:
@@ -38,6 +38,20 @@ engine:
 ## Export INT4 weights + run greedy generation demo
 engine-demo: engine
 	$(PYTHON) scripts/run_engine_demo.py
+
+## Run structured pruning benchmark (separate head-only and neuron-only sweeps)
+prune-benchmark:
+	$(PYTHON) scripts/run_pruning_benchmark.py \
+	  --head-ratios 0.1 0.2 0.3 0.5 --neuron-ratios 0
+	$(PYTHON) scripts/run_pruning_benchmark.py \
+	  --head-ratios 0 --neuron-ratios 0.1 0.2 0.3 0.5 --append
+	$(PYTHON) scripts/run_pruning_benchmark.py \
+	  --head-ratios 0.3 --neuron-ratios 0.3 --quantize --append
+
+## Quick pruning smoke-test: head-only 30%, 32 calib sequences
+prune-fast:
+	$(PYTHON) scripts/run_pruning_benchmark.py \
+	  --head-ratios 0.3 --neuron-ratios 0 --n-calib 32 --n-eval 64
 
 ## Remove the virtualenv and cached results
 clean:

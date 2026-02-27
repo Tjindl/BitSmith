@@ -1,0 +1,15 @@
+[
+  {
+    "method": "PRUNE 30%H/0%N",
+    "bits": 16,
+    "head_ratio": 0.3,
+    "neuron_ratio": 0.0,
+    "perplexity": 105.4584,
+    "size_mb": 243.54,
+    "size_reduction_pct": 2.15,
+    "ppl_degradation_pct": 222.7653,
+    "elapsed_s": 6.3,
+    "n_heads_pruned": 20,
+    "n_neurons_pruned": 0
+  }
+]

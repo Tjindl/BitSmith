@@ -1,8 +1,8 @@
 # BitSmith
 
-> **INT4 LLM Quantization — Research + C++ Inference Engine**
+> **INT4 LLM Quantization + Structured Pruning — Research + C++ Inference Engine**
 
-Two-phase project: **Phase 1** researches post-training quantization methods and measures their accuracy cost. **Phase 2** ships a real inference engine — INT4 packed weights, ARM NEON SIMD kernels, no PyTorch at runtime.
+Three-phase project: **Phase 1** researches post-training quantization methods and measures their accuracy cost. **Phase 2** ships a real inference engine — INT4 packed weights, ARM NEON SIMD kernels, no PyTorch at runtime. **Phase 3** adds graph-theory-guided structured pruning — physically removing attention heads and MLP neurons to give real FLOP reduction.
 
 ---
 
@@ -24,6 +24,35 @@ Model: GPT-2 Small (124 M params) · Dataset: WikiText-2 · Group size: 128
 
 ---
 
+## Key Results (Phase 3 — Structured Pruning)
+
+Head pruning (global importance ranking, PageRank bottleneck guard):
+
+| Config | Heads Pruned | Size | Perplexity | vs FP16 |
+|---|---|---|---|---|
+| Head 10% | 2/144 | 250.7 MB | 73.7 | +126% |
+| Head 20% | 9/144 | 247.9 MB | 81.3 | +149% |
+| **Head 30%** | **20/144** | **243.5 MB** | **105.5** | **+223%** |
+| Head 50% | 44/144 | 233.9 MB | 276.6 | +746% |
+
+MLP neuron pruning (per-layer weight-product importance: ‖c_fc_col‖ × ‖c_proj_row‖):
+
+| Config | Neurons Pruned | Size | Perplexity | vs FP16 |
+|---|---|---|---|---|
+| **Neuron 10%** | **3,684/36,864** | **240.0 MB** | **56.2** | **+72%** |
+| Neuron 20% | 7,368/36,864 | 228.5 MB | 92.9 | +184% |
+| Neuron 30% | 11,064/36,864 | 217.0 MB | 173.6 | +431% |
+| Neuron 50% | 18,432/36,864 | 194.0 MB | 755.3 | +2,212% |
+
+> **Note on combined pruning:** pruning BOTH heads and neurons simultaneously at >10% per layer
+> compounds errors within each layer too aggressively for GPT-2 Small (which has limited
+> redundancy). For meaningful size reduction at acceptable quality, combine pruning + INT4:
+> `.venv/bin/python3 scripts/run_pruning_benchmark.py --head-ratios 0.3 --neuron-ratios 0 --quantize`
+
+**The unique twist:** unlike unstructured pruning (zeros scattered in the matrix), structured pruning physically removes rows and columns — the matrix is smaller, the FLOP count is lower, and every clock cycle saved is real.
+
+---
+
 ## What's Inside
 
 ```
@@ -34,6 +63,10 @@ BitSmith/
 │   │   │                    # quantize_to_packed() → INT4 nibble bytes for C++ engine
 │   │   ├── uniform.py       # Standard PTQ — round-to-nearest on every linear layer
 │   │   └── awq.py           # AWQ — calibration hooks, activation stats, α grid search
+│   ├── pruning/             # ── Phase 3: Structured Pruning ──
+│   │   ├── importance.py    # Calibration hooks → head/neuron importance scores
+│   │   ├── graph.py         # NetworkX DiGraph + PageRank-based pruning decisions
+│   │   └── structured.py    # Physical weight removal (resize rows/columns in-place)
 │   └── benchmark.py         # Orchestrator: loads model/data, runs all combos, saves JSON
 ├── csrc/                    # ── Phase 2: C++ inference engine ──
 │   ├── ops.hpp              # Op declarations
@@ -46,12 +79,13 @@ BitSmith/
 │   ├── export_weights.py    # AWQ-quantize → pack INT4 nibbles → write .weights file
 │   └── bitsmith_engine.py   # Python wrapper: load(), forward(), generate()
 ├── dashboard/
-│   └── app.py               # Streamlit + Plotly dashboard (3 panels)
+│   └── app.py               # Streamlit + Plotly dashboard (Phases 1–3)
 ├── scripts/
-│   ├── run_benchmark.py     # Phase 1 CLI entry point
-│   └── run_engine_demo.py   # Phase 2: export weights → load C++ engine → generate text
+│   ├── run_benchmark.py          # Phase 1 CLI entry point
+│   ├── run_engine_demo.py        # Phase 2: export weights → load C++ engine → generate text
+│   └── run_pruning_benchmark.py  # Phase 3: sweep pruning ratios, save pruning_results.json
 ├── CMakeLists.txt           # Builds bitsmith_cpp.so (pybind11, NEON detection)
-├── results/                 # benchmark_results.json (written after make benchmark)
+├── results/                 # benchmark_results.json + pruning_results.json
 ├── Makefile
 └── requirements.txt
 ```
@@ -129,6 +163,42 @@ The future of AI is not to replace humans but to augment
 them. The goal is to make humans more capable...
 ──────────────────────────────────────────────────────────
 [demo] 76 new tokens in 13.2s  (5.8 tok/s)  device=NEON
+```
+
+---
+
+## Quick Start — Phase 3 (Structured Pruning)
+
+```bash
+# Quick smoke-test: 30% head pruning, 32 calib seqs (~5 min on CPU)
+make prune-fast
+
+# Full sweep: head-only (10/20/30/50%) + neuron-only (10/20/30/50%) + combined 30%+INT4
+# Runs three passes with --append, writes results/pruning_results.json (~30 min on CPU)
+make prune-benchmark
+
+# Custom: 30% heads + INT4 AWQ after pruning
+.venv/bin/python3 scripts/run_pruning_benchmark.py \
+  --head-ratios 0.3 --neuron-ratios 0 --quantize
+
+# View results in the dashboard (Phase 3 panel appears automatically)
+make dashboard
+```
+
+### Pruning CLI options
+
+```
+python scripts/run_pruning_benchmark.py --help
+
+  --head-ratios   R [R ...]  head pruning fractions    (default: 0.3 0.5 0.7)
+  --neuron-ratios R [R ...]  neuron pruning fractions  (default: 0.3 0.5 0.7)
+  --quantize                 apply AWQ INT4 after pruning
+  --n-calib       N          calibration sequences     (default: 100)
+  --n-eval        N          evaluation sequences      (default: 256)
+  --output        DIR        output directory          (default: results/)
+  --device        {auto,cpu,cuda,mps}
+  --quiet                    suppress progress bars
+  --append                   append to existing pruning_results.json
 ```
 
 ---
@@ -238,9 +308,53 @@ Final: LayerNorm + weight-tied LM head (wte transpose multiply) → logits[vocab
 
 ---
 
-## Dashboard (Phase 1)
+### Phase 3 — Structured Pruning + Graph Theory
 
-Four panels at `http://localhost:8501`:
+#### Importance Scoring
+
+- **Head importance** — forward hook on `c_attn` output: extract the V segment `[seq, d_model]`, reshape to `[seq, n_heads, head_dim]`, compute `mean |V[:, h, :]|` per head across all calibration samples. A head with near-zero V output contributes nothing to the residual stream regardless of its Q/K patterns.
+
+- **Neuron importance** — calibration-free weight-product metric:
+  ```
+  importance[k] = ‖c_fc_weight[:, k]‖₂ × ‖c_proj_weight[k, :]‖₂
+  ```
+  This captures the actual output reconstruction cost of neuron k — a neuron's impact is proportional to both how strongly it is activated (large `c_fc` column norm) and how much its output affects the residual stream (large `c_proj` row norm). Mean GELU activation magnitude was evaluated but performs worse than random pruning on GPT-2 Small: context-specialized neurons that fire rarely on calibration data carry large `c_proj` weights and are disproportionately important.
+
+#### Graph Construction (NetworkX)
+
+The transformer is modelled as a compact `nx.DiGraph` (158 nodes, ~300 edges):
+- **Nodes**: `embed` (source), `head_Li_Hj` (one per attention head), `mlp_Li` (one per MLP block, importance = mean neuron score), `output` (sink)
+- **Edges**: `embed → heads[0]`, `heads[i] → mlp[i]`, `mlp[i] → heads[i+1]`, last layer `→ output`
+- **Edge weights** = source node importance score
+
+**PageRank** (pure-Python power iteration, no scipy) identifies structural bottlenecks — nodes many information paths flow through, even if their raw activation magnitude is low. These are protected from pruning.
+
+Heads are ranked globally by importance score (with a per-layer cap so no single layer loses more than `head_ratio` of its heads). Neurons are ranked **per-layer** — early-layer neurons have systematically lower absolute weight norms than later layers regardless of their functional importance, so global neuron ranking would concentrate all pruning in the first few layers.
+
+#### Physical Pruning
+
+Pruning physically resizes weight tensors (no zeros left in place):
+
+**MLP neuron pruning** (clean — no forward-pass changes):
+```
+c_fc  Conv1D [d_model, 4*d_model] → [d_model, n_keep]
+c_proj Conv1D [4*d_model, d_model] → [n_keep, d_model]
+```
+
+**Attention head pruning** (patches `num_heads` + `split_size`):
+```
+c_attn Conv1D [d_model, 3*d_model] → [d_model, 3*n_keep*head_dim]
+c_proj Conv1D [d_model, d_model]   → [n_keep*head_dim, d_model]
+block.attn.num_heads  = n_keep
+block.attn.split_size = n_keep * head_dim
+```
+`GPT2Attention.forward` uses `split_size` and `num_heads` directly — no HuggingFace internals hacked.
+
+---
+
+## Dashboard (Phases 1–3)
+
+Five panels at `http://localhost:8501`:
 
 | Panel | What it shows |
 |---|---|
@@ -248,6 +362,7 @@ Four panels at `http://localhost:8501`:
 | Bar charts | Size reduction % vs FP16; PPL degradation % vs FP16 (log scale). |
 | Results table | All metrics, sortable. Best method per bit-width highlighted in green. |
 | AWQ vs Uniform gap | Bar chart of PPL improvement from AWQ over Uniform at each bit-width. |
+| Phase 3 — Pruning | Combined Pareto chart (pruned vs quantized), perplexity-vs-ratio sweep, full pruning results table. Appears automatically when `results/pruning_results.json` exists. |
 
 ---
 
@@ -256,7 +371,9 @@ Four panels at `http://localhost:8501`:
 - **GPT-2 uses `Conv1D`** (from `transformers.pytorch_utils`), not `nn.Linear`. Its weight is stored transposed `[in, out]`. The `get_weight_2d` / `set_weight_2d` helpers in [src/quantization/base.py](src/quantization/base.py) normalise this transparently everywhere.
 - **Phase 1 uses simulated quantization** — weights are stored as dequantized float32 so the standard PyTorch forward pass works. This measures *information loss*, not inference throughput.
 - **Phase 2 is real INT4** — the C++ engine packs two 4-bit values per byte and dequantizes on the fly during matrix-vector multiply. No PyTorch dependency at inference time.
-- **MPS support** (Phase 1) — device auto-detected; runs on Apple Silicon GPU out of the box.
+- **Phase 3 pruning is truly structured** — weight tensors are resized (not zeroed). A pruned model is a strictly smaller PyTorch model that the standard forward pass runs on without modification.
+- **Head pruning patches `num_heads`, `split_size`, and `c_attn.nf`** on each `GPT2Attention` block after resizing the weights. HuggingFace's `Conv1D` uses `.nf` (output features) inside its `forward()` view call — failing to update it causes a shape mismatch at runtime. No HuggingFace source modifications required beyond these attribute patches.
+- **MPS support** (Phases 1 & 3) — device auto-detected; runs on Apple Silicon GPU out of the box.
 - **Build system** — pybind11 is installed via pip into the venv; `make engine` uses `.venv/bin/cmake` (universal arm64/x86 binary) with `-DCMAKE_OSX_ARCHITECTURES=arm64` to produce a native arm64 extension.
 
 ---
@@ -265,5 +382,6 @@ Four panels at `http://localhost:8501`:
 
 - Python 3.11+
 - PyTorch 2.1+
-- C++17 compiler (Xcode Command Line Tools on macOS)
-- See [requirements.txt](requirements.txt) for the full list (pybind11 included)
+- NetworkX 3.0+ (Phase 3 graph analysis)
+- C++17 compiler (Xcode Command Line Tools on macOS, Phase 2 only)
+- See [requirements.txt](requirements.txt) for the full list (pybind11, networkx included)

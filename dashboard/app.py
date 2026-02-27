@@ -26,7 +26,8 @@ import streamlit as st
 # Config
 # ─────────────────────────────────────────────────────────────────────────────
 
-RESULTS_PATH = Path(__file__).parent.parent / "results" / "benchmark_results.json"
+RESULTS_PATH         = Path(__file__).parent.parent / "results" / "benchmark_results.json"
+PRUNING_RESULTS_PATH = Path(__file__).parent.parent / "results" / "pruning_results.json"
 
 METHOD_COLORS: dict[str, str] = {
     "FP16 (baseline)": "#636EFA",
@@ -40,6 +41,15 @@ PAGE_ICON = "⚡"
 # ─────────────────────────────────────────────────────────────────────────────
 # Data loading
 # ─────────────────────────────────────────────────────────────────────────────
+
+@st.cache_data(show_spinner=False)
+def load_pruning_results() -> pd.DataFrame:
+    if not PRUNING_RESULTS_PATH.exists():
+        return pd.DataFrame()
+    with open(PRUNING_RESULTS_PATH) as f:
+        raw = json.load(f)
+    return pd.DataFrame(raw)
+
 
 @st.cache_data(show_spinner=False)
 def load_results() -> pd.DataFrame:
@@ -398,14 +408,202 @@ if has_uniform and has_awq:
     st.caption("At lower bit-widths (INT4, INT2), AWQ's activation-aware scaling should give a larger gain.")
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Panel 5 (Phase 3): Structured Pruning Results
+# ─────────────────────────────────────────────────────────────────────────────
+
+df_prune = load_pruning_results()
+
+if not df_prune.empty:
+    st.divider()
+    st.subheader("Phase 3 — Structured Pruning Results")
+    st.caption(
+        "Graph-theory-guided structured pruning: attention heads and MLP neurons "
+        "are physically removed (rows/columns sliced) — real FLOP reduction, not just zeros."
+    )
+
+    # ── KPIs ─────────────────────────────────────────────────────────────────
+    best_prune_row = df_prune.loc[df_prune["perplexity"].idxmin()]
+    fp16_size      = baseline_row["size_mb"]
+
+    kp1, kp2, kp3, kp4 = st.columns(4)
+    kp1.metric("Configs tested", len(df_prune))
+    kp2.metric(
+        "Best pruned PPL",
+        f"{best_prune_row['perplexity']:.1f}",
+        delta=f"+{best_prune_row['ppl_degradation_pct']:.1f}% vs FP16",
+        delta_color="inverse",
+    )
+    kp3.metric(
+        "Smallest pruned size",
+        f"{df_prune['size_mb'].min():.0f} MB",
+        delta=f"-{df_prune['size_reduction_pct'].max():.1f}% vs FP16",
+    )
+    kp4.metric(
+        "Max heads pruned",
+        int(df_prune["n_heads_pruned"].max()),
+    )
+
+    col_p1, col_p2 = st.columns(2)
+
+    # ── Pareto scatter: pruning configs + quantization baseline ──────────────
+    with col_p1:
+        st.markdown("**Size vs Perplexity — pruning vs quantization**")
+        fig_prune_pareto = go.Figure()
+
+        # Overlay quant-only baselines from Phase 1/2 for reference
+        for family in df["method_family"].unique():
+            sub = df[df["method_family"] == family].sort_values("size_mb")
+            fig_prune_pareto.add_trace(
+                go.Scatter(
+                    x=sub["size_mb"],
+                    y=sub["perplexity"],
+                    mode="markers",
+                    name=f"Quant: {family}",
+                    marker=dict(size=8, symbol="circle-open", color=_color(family)),
+                    opacity=0.5,
+                    hovertemplate=(
+                        "<b>%{text}</b><br>Size: %{x:.1f} MB<br>PPL: %{y:.2f}<extra></extra>"
+                    ),
+                    text=sub["method"],
+                )
+            )
+
+        # Pruning configs
+        fig_prune_pareto.add_trace(
+            go.Scatter(
+                x=df_prune["size_mb"],
+                y=df_prune["perplexity"],
+                mode="markers+text",
+                name="Pruned",
+                text=df_prune["method"],
+                textposition="top center",
+                marker=dict(
+                    size=12,
+                    color="#FF6692",
+                    symbol="diamond",
+                    line=dict(width=1.5, color="white"),
+                ),
+                hovertemplate=(
+                    "<b>%{text}</b><br>"
+                    "Size: %{x:.1f} MB<br>"
+                    "PPL: %{y:.2f}<extra></extra>"
+                ),
+            )
+        )
+
+        fig_prune_pareto.update_layout(
+            height=420,
+            plot_bgcolor="rgba(0,0,0,0)",
+            paper_bgcolor="rgba(0,0,0,0)",
+            legend=dict(orientation="h", y=-0.3),
+            margin=dict(t=20, b=60, l=60, r=20),
+        )
+        fig_prune_pareto.update_yaxes(
+            type="log",
+            title_text="Perplexity — log scale (lower is better ↓)",
+            showgrid=True,
+            gridcolor="rgba(128,128,128,0.15)",
+        )
+        fig_prune_pareto.update_xaxes(
+            title_text="Model Size (MB)",
+            showgrid=True,
+            gridcolor="rgba(128,128,128,0.15)",
+        )
+        st.plotly_chart(fig_prune_pareto, use_container_width=True)
+
+    # ── Pruning ratio sweep: perplexity vs head_ratio ────────────────────────
+    with col_p2:
+        st.markdown("**Perplexity vs Head Pruning Ratio**")
+        # Group by head_ratio (average over neuron_ratio variants for clarity)
+        sweep_df = (
+            df_prune
+            .groupby("head_ratio")[["perplexity", "size_mb"]]
+            .mean()
+            .reset_index()
+        )
+        sweep_df["head_ratio_pct"] = (sweep_df["head_ratio"] * 100).round(0).astype(int)
+
+        fig_sweep = go.Figure()
+        fig_sweep.add_trace(
+            go.Scatter(
+                x=sweep_df["head_ratio_pct"],
+                y=sweep_df["perplexity"],
+                mode="lines+markers",
+                name="Pruned model PPL",
+                line=dict(color="#FF6692", width=2),
+                marker=dict(size=8, color="#FF6692"),
+            )
+        )
+        # Add FP16 baseline reference line
+        fig_sweep.add_hline(
+            y=baseline_row["perplexity"],
+            line_dash="dot",
+            line_color="#636EFA",
+            annotation_text="FP16 baseline",
+            annotation_position="right",
+        )
+
+        fig_sweep.update_layout(
+            height=420,
+            xaxis_title="Head Pruning Ratio (%)",
+            yaxis_title="Perplexity (lower is better ↓)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            paper_bgcolor="rgba(0,0,0,0)",
+            margin=dict(t=20, b=40, l=60, r=40),
+        )
+        fig_sweep.update_xaxes(showgrid=True, gridcolor="rgba(128,128,128,0.15)")
+        fig_sweep.update_yaxes(showgrid=True, gridcolor="rgba(128,128,128,0.15)")
+        st.plotly_chart(fig_sweep, use_container_width=True)
+
+    # ── Full pruning results table ────────────────────────────────────────────
+    st.markdown("**All Pruning Configurations**")
+    prune_display = df_prune[[
+        "method", "head_ratio", "neuron_ratio",
+        "perplexity", "size_mb", "size_reduction_pct", "ppl_degradation_pct",
+        "n_heads_pruned", "n_neurons_pruned", "elapsed_s",
+    ]].copy()
+    prune_display.columns = [
+        "Config", "Head Ratio", "Neuron Ratio",
+        "Perplexity ↓", "Size (MB)", "Size Reduction %", "PPL Degradation %",
+        "Heads Pruned", "Neurons Pruned", "Time (s)",
+    ]
+    prune_display = prune_display.sort_values("Perplexity ↓")
+    st.dataframe(
+        prune_display.style.format({
+            "Head Ratio":       "{:.0%}",
+            "Neuron Ratio":     "{:.0%}",
+            "Perplexity ↓":     "{:.2f}",
+            "Size (MB)":        "{:.1f}",
+            "Size Reduction %": "{:.1f}%",
+            "PPL Degradation %":"{:.1f}%",
+            "Time (s)":         "{:.0f}",
+        }),
+        use_container_width=True,
+        height=300,
+    )
+    st.caption(
+        "Structured pruning physically resizes weight matrices (no zeros left in place). "
+        "Combined with INT4 AWQ, this gives the smallest model footprint without PyTorch at runtime."
+    )
+else:
+    with st.expander("Phase 3 — Structured Pruning (results not yet generated)"):
+        st.info(
+            "Run the pruning benchmark to generate results:\n\n"
+            "```bash\nmake prune-benchmark\n```\n\n"
+            "Or for a quick smoke-test (30% pruning, ~5 min):\n\n"
+            "```bash\nmake prune-fast\n```"
+        )
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Footer
 # ─────────────────────────────────────────────────────────────────────────────
 
 st.markdown("---")
 st.markdown(
     "<div style='text-align:center; color: gray; font-size: 0.8em;'>"
-    "BitSmith · Phase 1 · GPT-2 Small · WikiText-2 · "
-    "Uniform PTQ & AWQ · Per-group asymmetric quantization"
+    "BitSmith · GPT-2 Small · WikiText-2 · "
+    "Uniform PTQ &amp; AWQ (Phase 1) · NEON INT4 Engine (Phase 2) · "
+    "Structured Pruning + Graph Theory (Phase 3)"
     "</div>",
     unsafe_allow_html=True,
 )
